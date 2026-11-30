@@ -1,0 +1,41 @@
+name: Oracle free server
+# Keeps asking Oracle Cloud for an Always Free Ampere server until it has room (see oci.mjs).
+# Each run tries for ~54 minutes; a new run starts every 30 minutes and waits for the one before it,
+# so it is trying almost all the time. It turns itself off when the server exists.
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: oracle
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+  actions: write
+
+jobs:
+  try:
+    runs-on: ubuntu-latest
+    timeout-minutes: 62
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node oci.mjs
+        env:
+          OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_KEY: ${{ secrets.OCI_KEY }}
+          OCI_AD: ${{ secrets.OCI_AD }}
+          OCI_SUBNET: ${{ secrets.OCI_SUBNET }}
+          OCI_IMAGE: ${{ secrets.OCI_IMAGE }}
+          SSH_PUB: ${{ secrets.SSH_PUB }}
+          STATUS_URL: ${{ secrets.STATUS_URL }}
+          STATUS_KEY: ${{ secrets.STATUS_KEY }}
+          GH_TOKEN: ${{ github.token }}
