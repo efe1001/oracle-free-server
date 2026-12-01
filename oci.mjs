@@ -115,6 +115,10 @@ async function main() {
     await sleep(110_000 + Math.random() * 20_000);
   }
   await report({ state: 'trying', attempts, lastMsg: lastMsg || 'out of capacity' });
+  // Start the next run now (it waits for this one to end): GitHub's schedule is unreliable and skipped hours
+  // on 1 Dec 2026. The schedule in oracle.yml stays as a backup.
+  const next = await github('POST', '/actions/workflows/oracle.yml/dispatches', { ref: 'main' });
+  log(next ? 'next run started' : 'could not start the next run (the schedule will)');
 }
 
 main().catch((e) => { console.error('FAILED', e.message); process.exit(1); });
