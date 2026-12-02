@@ -137,8 +137,13 @@ async function main() {
   }
 
   const sizes = [[2, 12], [1, 6]]; // the account's free maximum first, then the smallest
-  let lastMsg = '';
+  let lastMsg = '', slot = 0;
+  // Oracle allows about one create call every 2 minutes per account (a second one within that gets 429 "too many
+  // requests": seen 2 Dec 2026 at 20 s and at 60 s apart). So until the Micro server exists, the slots take turns:
+  // big server, Micro, big server, Micro … each ~2 minutes apart.
+  const gap = () => sleep(115_000 + Math.random() * 10_000);
   while (Date.now() - started < RUN_MS) {
+    if (!jobs && microOn && slot++ % 2 === 1) { await tryMicro(ad, subnetId, pub); await gap(); continue; }
     const [ocpus, mem] = sizes[attempts % sizes.length]; attempts++;
     const r = await call('POST', `${CORE}/20160918/instances`, {
       availabilityDomain: ad, compartmentId: cfg.tenancy, displayName: NAME, shape: 'VM.Standard.A1.Flex',
@@ -162,11 +167,8 @@ async function main() {
         throw new Error(`this needs a change, not a retry: ${lastMsg}`);
       }
     }
-    // The Micro server for the jobs, between the big-server attempts (until we have one).
-    // Oracle refuses ("too many requests", 429) a second create call within ~20 s, so the two alternate a minute apart.
-    if (!jobs && microOn) { await sleep(60_000 + Math.random() * 10_000); await tryMicro(ad, subnetId, pub); }
     // Oracle throttles create calls: one attempt about every 2 minutes (a little random so it never lines up).
-    await sleep((!jobs && microOn ? 60_000 : 110_000) + Math.random() * 10_000);
+    await gap();
   }
   await report({ state: 'trying', attempts, lastMsg: lastMsg || 'out of capacity' });
   // Start the next run now (it waits for this one to end): GitHub's schedule is unreliable and skipped hours
