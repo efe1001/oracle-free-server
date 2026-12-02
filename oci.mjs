@@ -3,6 +3,8 @@
 // Nothing secret is in this file: the account details come from the repository's encrypted secrets.
 // When a server is created: it opens an issue here (GitHub emails the owner), reports to the site's admin page,
 // and turns this workflow off.
+// Since 2 Dec 2026 it also asks for one small Always Free AMD "Micro" server (VM.Standard.E2.1.Micro, 1 GB) for the
+// background jobs. Micro servers are found far more often. Getting one does NOT stop the search for the Ampere server.
 import { createHash, createSign } from 'node:crypto';
 
 const env = (k) => { const v = process.env[k]; if (!v) throw new Error(`missing secret ${k}`); return v.trim(); };
@@ -11,6 +13,8 @@ const key = env('OCI_KEY').replace(/\\n/g, '\n');
 const keyId = `${cfg.tenancy}/${cfg.user}/${cfg.fingerprint}`;
 const CORE = `https://iaas.${cfg.region}.oraclecloud.com`;
 const NAME = 'dexgrade-server';
+const JOBS = 'dexgrade-jobs';
+const MICRO = 'VM.Standard.E2.1.Micro';
 const RUN_MS = 54 * 60_000;
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -54,7 +58,7 @@ async function publicIp(instanceId) {
 async function report(status) {
   const url = process.env.STATUS_URL, k = process.env.STATUS_KEY;
   if (!url || !k) return;
-  await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-oracle-key': k }, body: JSON.stringify({ ...status, run: process.env.GITHUB_RUN_ID || null }), signal: AbortSignal.timeout(20_000) })
+  await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-oracle-key': k }, body: JSON.stringify({ ...status, ...(jobs ? { jobs } : {}), run: process.env.GITHUB_RUN_ID || null }), signal: AbortSignal.timeout(20_000) })
     .then((r) => log('reported to the admin page:', r.status)).catch((e) => log('could not report to the admin page:', e.message));
 }
 
@@ -72,10 +76,56 @@ async function done(server, created) {
   await github('PUT', '/actions/workflows/oracle.yml/disable');
 }
 
+// ---- The small Micro server for the background jobs ----
+let jobs = null; // { id, ip, ocpus, mem, at } once it exists
+let microOn = true; // false when Oracle says this account can't have one (stop asking)
+let microImage = null, microTries = 0;
+async function findMicroImage() {
+  // OCI_IMAGE is an Arm image for the Ampere server; a Micro server needs an x86 one. Newest Ubuntu that fits it.
+  for (const q of ['operatingSystem=Canonical%20Ubuntu&operatingSystemVersion=24.04', 'operatingSystem=Canonical%20Ubuntu', 'operatingSystem=Oracle%20Linux']) {
+    const r = await call('GET', `${CORE}/20160918/images?compartmentId=${cfg.tenancy}&${q}&shape=${MICRO}&sortBy=TIMECREATED&sortOrder=DESC&limit=10`);
+    const img = (Array.isArray(r.json) ? r.json : []).find((i) => !/aarch64|gpu/i.test(i.displayName || ''));
+    if (img) { log(`Micro image: ${img.displayName}`); return img.id; }
+  }
+  return null;
+}
+async function tryMicro(ad, subnetId, pub) {
+  if (!microImage) microImage = await findMicroImage();
+  if (!microImage) { log('no x86 image found for the Micro server: not asking for one'); microOn = false; return; }
+  microTries++;
+  const r = await call('POST', `${CORE}/20160918/instances`, {
+    availabilityDomain: ad, compartmentId: cfg.tenancy, displayName: JOBS, shape: MICRO,
+    // 50 GB boot disk: with the Ampere server's 100 GB that stays inside the free 200 GB.
+    sourceDetails: { sourceType: 'image', imageId: microImage, bootVolumeSizeInGBs: 50 },
+    createVnicDetails: { subnetId, assignPublicIp: true, displayName: JOBS },
+    metadata: { ssh_authorized_keys: pub },
+  });
+  if (r.status === 200) {
+    log('CREATED the Micro server for the jobs');
+    const ip = await publicIp(r.json.id);
+    jobs = { id: r.json.id, ip, ocpus: 0.125, mem: 1, at: new Date().toISOString() };
+    log(`JOBS SERVER: ${ip} ${r.json.id}`);
+    await report({ state: 'trying', attempts: 0, lastMsg: 'Micro server for the jobs created; still asking for the big server', note: true });
+    await github('POST', '/issues', { title: `Oracle free Micro server (jobs) ready: ${ip}`, body: `Created ${jobs.at}\n\n- Public IP: **${ip}**\n- Size: Micro (1/8 OCPU / 1 GB), for the background jobs\n- Instance: \`${jobs.id}\`\n\nThe search for the big Ampere server keeps running.` });
+    return;
+  }
+  const msg = typeof r.json === 'object' ? `${r.json.code}: ${r.json.message}` : String(r.json).slice(0, 200);
+  if (/capacity/i.test(msg)) log(`Micro attempt ${microTries}: out of capacity`);
+  else {
+    log(`Micro attempt ${microTries} failed (${r.status}) ${msg}`);
+    if (/LimitExceeded|NotAuthorized|InvalidParameter/i.test(msg) && microTries > 2) { log('Micro server: stopped asking (needs a change, not a retry)'); microOn = false; }
+  }
+}
+
 let attempts = 0;
 async function main() {
   const started = Date.now();
   const ad = env('OCI_AD'), subnetId = env('OCI_SUBNET'), imageId = env('OCI_IMAGE'), pub = env('SSH_PUB');
+
+  // The Micro server from an earlier run?
+  const jl = await call('GET', `${CORE}/20160918/instances?compartmentId=${cfg.tenancy}&displayName=${JOBS}`);
+  const hj = (Array.isArray(jl.json) ? jl.json : []).find((i) => !['TERMINATED', 'TERMINATING'].includes(i.lifecycleState));
+  if (hj) { jobs = { id: hj.id, ip: await publicIp(hj.id), ocpus: 0.125, mem: 1, at: hj.timeCreated }; log(`Micro server for the jobs already exists: ${jobs.ip}`); }
 
   // Already have one (a run before this one got it)? Then stop.
   const list = await call('GET', `${CORE}/20160918/instances?compartmentId=${cfg.tenancy}&displayName=${NAME}`);
@@ -111,8 +161,10 @@ async function main() {
         throw new Error(`this needs a change, not a retry: ${lastMsg}`);
       }
     }
+    // The Micro server for the jobs, between the big-server attempts (until we have one).
+    if (!jobs && microOn) { await sleep(20_000); await tryMicro(ad, subnetId, pub); }
     // Oracle throttles create calls: one attempt about every 2 minutes (a little random so it never lines up).
-    await sleep(110_000 + Math.random() * 20_000);
+    await sleep(90_000 + Math.random() * 20_000);
   }
   await report({ state: 'trying', attempts, lastMsg: lastMsg || 'out of capacity' });
   // Start the next run now (it waits for this one to end): GitHub's schedule is unreliable and skipped hours
