@@ -111,6 +111,7 @@ async function tryMicro(ad, subnetId, pub) {
   }
   const msg = typeof r.json === 'object' ? `${r.json.code}: ${r.json.message}` : String(r.json).slice(0, 200);
   if (/capacity/i.test(msg)) log(`Micro attempt ${microTries}: out of capacity`);
+  else if (r.status === 429) log(`Micro attempt ${microTries}: Oracle says slow down`);
   else {
     log(`Micro attempt ${microTries} failed (${r.status}) ${msg}`);
     if (/LimitExceeded|NotAuthorized|InvalidParameter/i.test(msg) && microTries > 2) { log('Micro server: stopped asking (needs a change, not a retry)'); microOn = false; }
@@ -162,9 +163,10 @@ async function main() {
       }
     }
     // The Micro server for the jobs, between the big-server attempts (until we have one).
-    if (!jobs && microOn) { await sleep(20_000); await tryMicro(ad, subnetId, pub); }
+    // Oracle refuses ("too many requests", 429) a second create call within ~20 s, so the two alternate a minute apart.
+    if (!jobs && microOn) { await sleep(60_000 + Math.random() * 10_000); await tryMicro(ad, subnetId, pub); }
     // Oracle throttles create calls: one attempt about every 2 minutes (a little random so it never lines up).
-    await sleep(90_000 + Math.random() * 20_000);
+    await sleep((!jobs && microOn ? 60_000 : 110_000) + Math.random() * 10_000);
   }
   await report({ state: 'trying', attempts, lastMsg: lastMsg || 'out of capacity' });
   // Start the next run now (it waits for this one to end): GitHub's schedule is unreliable and skipped hours
